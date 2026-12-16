@@ -45,16 +45,36 @@
     });
   }
 
-  function applyTheme(e) {
-    var dark = !!e.matches;
-    lightSheet.media = dark ? 'not all' : '';
-    darkSheet.media = dark ? '' : 'not all';
+  var nativeColorScheme = null;
+  var darkMediaQuery = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
+
+  function isDarkTheme() {
+    if (nativeColorScheme === 'dark') return true;
+    if (nativeColorScheme === 'light') return false;
+    return !!(darkMediaQuery && darkMediaQuery.matches);
   }
 
-  if (window.matchMedia) {
-    var mq = window.matchMedia('(prefers-color-scheme: dark)');
-    applyTheme(mq);
-    if (mq.addEventListener) mq.addEventListener('change', applyTheme);
+  function applyTheme() {
+    var dark = isDarkTheme();
+    lightSheet.media = dark ? 'not all' : '';
+    darkSheet.media = dark ? '' : 'not all';
+    if (window.__updatePreviewTheme) window.__updatePreviewTheme(dark);
+  }
+
+  function setColorScheme(scheme) {
+    if (scheme === 'dark' || scheme === 'light') {
+      nativeColorScheme = scheme;
+      document.documentElement.dataset.theme = scheme;
+    } else {
+      nativeColorScheme = null;
+      delete document.documentElement.dataset.theme;
+    }
+    applyTheme();
+  }
+
+  applyTheme();
+  if (darkMediaQuery && darkMediaQuery.addEventListener) {
+    darkMediaQuery.addEventListener('change', applyTheme);
   }
 
   function hasUnescapedPair(text, open, close) {
@@ -154,7 +174,7 @@
       ? Number(window.MDPreviewAndroid.getReadingProgress(readingDocumentId)) : 0;
     if (!Number.isFinite(readingProgress) || readingProgress < 0 || readingProgress > 1) readingProgress = 0;
 
-    closeSearch();
+    closeSearch(true);
     var markdown = payload && payload.markdown ? String(payload.markdown) : '';
     var name = payload && payload.name ? String(payload.name) : 'Untitled.md';
     var baseHref = payload && payload.baseHref ? String(payload.baseHref) : '';
@@ -165,6 +185,7 @@
     if (baseHref) baseEl.setAttribute('href', baseHref);
     else baseEl.removeAttribute('href');
     previewEl.innerHTML = window.marked ? window.marked.parse(markdown) : markdown;
+    syncBackState();
     if (readingDocumentId) {
       restoreReadingProgress();
       requestAnimationFrame(restoreReadingProgress);
@@ -345,6 +366,7 @@
     searchOriginScroll = position;
     document.body.classList.add('searching');
     searchBox.hidden = false;
+    syncBackState();
     focusSearchInput(position);
   });
 
@@ -363,29 +385,67 @@
     }
   });
 
-  function closeSearch() {
-    var position = searchHits.length ? currentScroll() : searchOriginScroll;
+  function syncBackState() {
+    if (window.MDPreviewAndroid && window.MDPreviewAndroid.setCanGoBack) {
+      var canGoBack = !document.body.classList.contains('empty') ||
+        document.body.classList.contains('searching');
+      window.MDPreviewAndroid.setCanGoBack(canGoBack);
+    }
+  }
+
+  function closeSearch(skipRestore) {
+    var position = skipRestore ? null : (searchHits.length ? currentScroll() : searchOriginScroll);
     searchInput.blur();
     document.body.classList.remove('searching');
     searchBox.hidden = true;
     searchInput.value = '';
     clearSearch();
-    restoreScroll(position);
+    if (position) restoreScroll(position);
     searchOriginScroll = null;
+    syncBackState();
   }
 
-  searchClose.addEventListener('click', closeSearch);
+  function setEmpty() {
+    saveReadingProgress();
+    readingDocumentId = null;
+    restoringReading = false;
+    readingProgress = 0;
+    closeSearch(true);
+    document.body.classList.add('empty');
+    titleEl.textContent = 'MD Preview';
+    document.title = 'MD Preview';
+    baseEl.removeAttribute('href');
+    previewEl.innerHTML = '';
+    window.scrollTo(0, 0);
+    syncBackState();
+    sendNative('recent');
+  }
+
+  function handleBack() {
+    if (document.body.classList.contains('searching')) {
+      closeSearch();
+      return true;
+    }
+    if (!document.body.classList.contains('empty')) {
+      setEmpty();
+      return true;
+    }
+    syncBackState();
+    return false;
+  }
+
+  searchClose.addEventListener('click', function() {
+    closeSearch();
+  });
 
   window.MDPreview = {
     render: render,
     setRecent: renderRecent,
-    setEmpty: function() {
-      closeSearch();
-      document.body.classList.add('empty');
-      titleEl.textContent = 'MD Preview';
-      previewEl.innerHTML = '';
-    }
+    setEmpty: setEmpty,
+    setColorScheme: setColorScheme,
+    handleBack: handleBack
   };
 
+  syncBackState();
   sendNative('recent');
 })();

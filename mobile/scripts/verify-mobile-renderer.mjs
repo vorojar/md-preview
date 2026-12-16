@@ -85,17 +85,20 @@ const result = await page.evaluate((searchHits) => ({
   bad: window.__bad === 1
 }), searchHitCount);
 
-await page.emulateMedia({ media: 'screen' });
+await page.emulateMedia({ media: 'screen', colorScheme: 'light' });
 await page.evaluate(() => {
   window.__positions = {};
+  window.__canGoBack = null;
   window.MDPreviewAndroid = {
     getReadingProgress: id => window.__positions[id] || 0,
-    saveReadingProgress: (id, progress) => { window.__positions[id] = progress; }
+    saveReadingProgress: (id, progress) => { window.__positions[id] = progress; },
+    setCanGoBack: enabled => { window.__canGoBack = !!enabled; }
   };
   window.__readingFixture = { documentId: 'content://provider/document/A', name: 'A.md', markdown: '# Reading\n\n' + ('A long paragraph for reading.\n\n'.repeat(200)) };
   window.MDPreview.render(window.__readingFixture);
 });
 await page.waitForTimeout(100);
+if (await page.evaluate(() => window.__canGoBack) !== true) throw new Error('Reading view must enable back navigation');
 if (await page.evaluate(() => window.scrollY) !== 0) throw new Error('New document must start at top');
 await page.evaluate(() => {
   window.dispatchEvent(new Event('wheel'));
@@ -118,6 +121,50 @@ await page.evaluate(() => {
 await page.waitForTimeout(100);
 const delayed = await page.evaluate(() => window.scrollY / (document.documentElement.scrollHeight - innerHeight));
 if (Math.abs(delayed - 0.6) > 0.02) throw new Error(`Delayed layout lost reading progress: ${delayed}`);
+
+await page.evaluate(() => window.MDPreview.setColorScheme('dark'));
+const nativeDark = await page.evaluate(() => ({
+  bg: getComputedStyle(document.body).backgroundColor,
+  darkMedia: document.getElementById('hljs-dark').media,
+  lightMedia: document.getElementById('hljs-light').media
+}));
+if (nativeDark.bg !== 'rgb(30, 30, 30)' || nativeDark.darkMedia !== '' || nativeDark.lightMedia !== 'not all') {
+  throw new Error(`Native dark color scheme sync failed: ${JSON.stringify(nativeDark)}`);
+}
+await page.evaluate(() => window.MDPreview.setColorScheme('light'));
+const nativeLight = await page.evaluate(() => ({
+  bg: getComputedStyle(document.body).backgroundColor,
+  darkMedia: document.getElementById('hljs-dark').media,
+  lightMedia: document.getElementById('hljs-light').media
+}));
+if (nativeLight.bg !== 'rgb(255, 255, 255)' || nativeLight.darkMedia !== 'not all' || nativeLight.lightMedia !== '') {
+  throw new Error(`Native light color scheme sync failed: ${JSON.stringify(nativeLight)}`);
+}
+
+await page.locator('#search-toggle').click();
+const closedSearch = await page.evaluate(() => window.MDPreview.handleBack());
+const afterSearchBack = await page.evaluate(() => ({
+  searching: document.body.classList.contains('searching'),
+  empty: document.body.classList.contains('empty'),
+  canGoBack: window.__canGoBack
+}));
+if (!closedSearch || afterSearchBack.searching || afterSearchBack.empty || !afterSearchBack.canGoBack) {
+  throw new Error(`Back during search should close search first: ${JSON.stringify(afterSearchBack)}`);
+}
+const returnedHome = await page.evaluate(() => window.MDPreview.handleBack());
+await page.waitForTimeout(50);
+const homeState = await page.evaluate(() => ({
+  empty: document.body.classList.contains('empty'),
+  title: document.getElementById('title').textContent,
+  docTitle: document.title,
+  canGoBack: window.__canGoBack,
+  savedProgress: window.__positions['content://provider/document/A'],
+  secondBack: window.MDPreview.handleBack()
+}));
+if (!returnedHome || !homeState.empty || homeState.title !== 'MD Preview' || homeState.docTitle !== 'MD Preview' ||
+    homeState.canGoBack !== false || Math.abs(homeState.savedProgress - 0.6) > 0.02 || homeState.secondBack !== false) {
+  throw new Error(`Back from reading view failed: ${JSON.stringify(homeState)}`);
+}
 await browser.close();
 
 if (errors.length) {

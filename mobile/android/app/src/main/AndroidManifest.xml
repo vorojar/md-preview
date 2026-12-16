@@ -7,6 +7,7 @@
         android:supportsRtl="true"
         android:usesCleartextTraffic="false"
         android:resizeableActivity="true"
+        android:enableOnBackInvokedCallback="true"
         android:theme="@style/AppTheme">
         <activity
             android:name=".MainActivity"

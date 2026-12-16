@@ -6,6 +6,7 @@ import android.content.ActivityNotFoundException;
 import android.content.ContentResolver;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.res.Configuration;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Build;
@@ -15,6 +16,9 @@ import android.print.PrintAttributes;
 import android.print.PrintDocumentAdapter;
 import android.print.PrintManager;
 import android.provider.OpenableColumns;
+import android.view.View;
+import android.view.Window;
+import android.view.WindowInsetsController;
 import android.webkit.ValueCallback;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebSettings;
@@ -22,6 +26,8 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.webkit.WebResourceRequest;
 import android.widget.Toast;
+import android.window.OnBackInvokedCallback;
+import android.window.OnBackInvokedDispatcher;
 
 import org.json.JSONException;
 import org.json.JSONArray;
@@ -69,17 +75,50 @@ public final class MainActivity extends Activity {
         "application/x-md",
         "application/vnd.daringfireball.markdown"
     };
+    private static final int LIGHT_BACKGROUND = 0xFFFFFFFF;
+    private static final int DARK_BACKGROUND = 0xFF1E1E1E;
     private WebView webView;
     private Uri pendingUri;
+    private boolean canGoBack;
+    private OnBackInvokedCallback backInvokedCallback;
+    private boolean backCallbackRegistered;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            backInvokedCallback = this::handleBackNavigation;
+        }
         webView = new WebView(this);
         setContentView(webView);
+        applySystemTheme(isNightMode(getResources().getConfiguration()));
         configureWebView();
         pendingUri = uriFromIntent(getIntent());
         webView.loadUrl("file:///android_asset/preview.html");
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        boolean dark = isNightMode(newConfig);
+        applySystemTheme(dark);
+        sendColorSchemeToWeb(dark);
+    }
+
+    @Override
+    @SuppressWarnings("deprecation")
+    public void onBackPressed() {
+        if (canGoBack) {
+            handleBackNavigation();
+            return;
+        }
+        super.onBackPressed();
+    }
+
+    @Override
+    protected void onDestroy() {
+        updateBackCallback(false);
+        super.onDestroy();
     }
 
     @Override
@@ -119,11 +158,15 @@ public final class MainActivity extends Activity {
         settings.setAllowFileAccessFromFileURLs(false);
         settings.setAllowUniversalAccessFromFileURLs(false);
         settings.setBlockNetworkLoads(true);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            settings.setAlgorithmicDarkeningAllowed(false);
+        }
 
         webView.addJavascriptInterface(new Bridge(), "MDPreviewAndroid");
         webView.setWebViewClient(new WebViewClient() {
             @Override
             public void onPageFinished(WebView view, String url) {
+                sendColorSchemeToWeb(isNightMode(getResources().getConfiguration()));
                 sendRecentToWeb();
                 if (pendingUri != null) {
                     Uri uri = pendingUri;
@@ -580,6 +623,74 @@ public final class MainActivity extends Activity {
         evaluate("window.MDPreview && window.MDPreview.setRecent(" + recentFiles() + ");");
     }
 
+    private boolean isNightMode(Configuration config) {
+        return config != null
+            && (config.uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
+    }
+
+    @SuppressWarnings("deprecation")
+    private void applySystemTheme(boolean dark) {
+        int bg = dark ? DARK_BACKGROUND : LIGHT_BACKGROUND;
+        if (webView != null) {
+            webView.setBackgroundColor(bg);
+        }
+        Window window = getWindow();
+        if (window == null) {
+            return;
+        }
+        View decorView = window.getDecorView();
+        decorView.setBackgroundColor(bg);
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            window.setStatusBarColor(bg);
+            window.setNavigationBarColor(bg);
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            WindowInsetsController controller = window.getInsetsController();
+            if (controller != null) {
+                int mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                    | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+                controller.setSystemBarsAppearance(dark ? 0 : mask, mask);
+            }
+        } else {
+            int flags = decorView.getSystemUiVisibility();
+            int lightFlags = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                lightFlags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+            }
+            if (dark) {
+                flags &= ~lightFlags;
+            } else {
+                flags |= lightFlags;
+            }
+            decorView.setSystemUiVisibility(flags);
+        }
+    }
+
+    private void sendColorSchemeToWeb(boolean dark) {
+        String scheme = dark ? "dark" : "light";
+        evaluate("window.MDPreview && window.MDPreview.setColorScheme && window.MDPreview.setColorScheme('" + scheme + "');");
+    }
+
+    private void updateBackCallback(boolean enabled) {
+        canGoBack = enabled;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && backInvokedCallback != null) {
+            if (enabled && !backCallbackRegistered) {
+                getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                    OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                    backInvokedCallback
+                );
+                backCallbackRegistered = true;
+            } else if (!enabled && backCallbackRegistered) {
+                getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(backInvokedCallback);
+                backCallbackRegistered = false;
+            }
+        }
+    }
+
+    private void handleBackNavigation() {
+        evaluate("window.MDPreview && window.MDPreview.handleBack && window.MDPreview.handleBack();");
+    }
+
     @Override
     protected void onPause() {
         evaluate("window.__mdPreviewSaveReadingProgress && window.__mdPreviewSaveReadingProgress();");
@@ -587,6 +698,10 @@ public final class MainActivity extends Activity {
     }
 
     private final class Bridge {
+        @JavascriptInterface
+        public void setCanGoBack(boolean enabled) {
+            runOnUiThread(() -> updateBackCallback(enabled));
+        }
         @JavascriptInterface
         public float getReadingProgress(String documentId) {
             return getSharedPreferences("reading-progress", MODE_PRIVATE).getFloat(documentId, 0f);

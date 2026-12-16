@@ -158,6 +158,10 @@
   }
 
   function currentMermaidTheme() {
+    var explicit = document.documentElement && document.documentElement.dataset &&
+      document.documentElement.dataset.theme;
+    if (explicit === 'dark') return 'dark';
+    if (explicit === 'light') return 'default';
     return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ?
       'dark' :
       'default';
@@ -196,6 +200,7 @@
       var source = code.textContent;
       var container = document.createElement('div');
       container.className = 'mdp-mermaid';
+      container.dataset.mdpMermaidSource = source;
       container.textContent = source;
       pre.parentNode.replaceChild(container, pre);
       renderMermaid(container, source);
@@ -354,6 +359,16 @@
     style.id = 'katex-css';
     style.textContent = css;
     document.head.appendChild(style);
+  };
+
+  window.__updatePreviewTheme = function() {
+    if (!flags.mermaid || !window.mermaid) return;
+    var root = document.getElementById('preview');
+    if (!root) return;
+    var containers = root.querySelectorAll('.mdp-mermaid[data-mdp-mermaid-source]');
+    Array.prototype.forEach.call(containers, function(container) {
+      renderMermaid(container, container.dataset.mdpMermaidSource);
+    });
   };
 
   window.__enhancePreview = function() {
