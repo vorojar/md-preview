@@ -88,10 +88,14 @@ const result = await page.evaluate((searchHits) => ({
 await page.emulateMedia({ media: 'screen', colorScheme: 'light' });
 await page.evaluate(() => {
   window.__positions = {};
+  window.__saveCount = 0;
   window.__canGoBack = null;
   window.MDPreviewAndroid = {
     getReadingProgress: id => window.__positions[id] || 0,
-    saveReadingProgress: (id, progress) => { window.__positions[id] = progress; },
+    saveReadingProgress: (id, progress) => {
+      window.__saveCount += 1;
+      window.__positions[id] = progress;
+    },
     setCanGoBack: enabled => { window.__canGoBack = !!enabled; }
   };
   window.__readingFixture = { documentId: 'content://provider/document/A', name: 'A.md', markdown: '# Reading\n\n' + ('A long paragraph for reading.\n\n'.repeat(200)) };
@@ -102,11 +106,17 @@ if (await page.evaluate(() => window.__canGoBack) !== true) throw new Error('Rea
 if (await page.evaluate(() => window.scrollY) !== 0) throw new Error('New document must start at top');
 await page.evaluate(() => {
   window.dispatchEvent(new Event('wheel'));
-  window.scrollTo(0, (document.documentElement.scrollHeight - innerHeight) * 0.6);
+  const max = document.documentElement.scrollHeight - innerHeight;
+  for (let i = 1; i <= 5; i++) {
+    window.scrollTo(0, max * (0.1 * i));
+  }
+  window.scrollTo(0, max * 0.6);
 });
 await page.waitForTimeout(100);
 const progress = await page.evaluate(() => window.__positions['content://provider/document/A']);
+const saveCountAfterBurst = await page.evaluate(() => window.__saveCount);
 if (Math.abs(progress - 0.6) > 0.02) throw new Error(`Reading progress not saved: ${progress}`);
+if (saveCountAfterBurst > 2) throw new Error(`Scroll progress saves must be debounced, got ${saveCountAfterBurst}`);
 await page.evaluate(() => window.MDPreview.render({ ...window.__readingFixture, documentId: 'content://provider/document/B' }));
 await page.waitForTimeout(100);
 if (await page.evaluate(() => window.scrollY) !== 0) throw new Error('Different files share reading progress');

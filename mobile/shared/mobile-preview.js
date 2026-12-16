@@ -142,13 +142,38 @@
   var readingDocumentId = null;
   var restoringReading = false;
   var readingProgress = 0;
+  var lastSavedDocumentId = null;
+  var lastSavedProgress = -1;
+  var saveProgressTimer = null;
+  var renderVersion = 0;
+
+  function clearSaveProgressTimer() {
+    if (saveProgressTimer !== null) {
+      clearTimeout(saveProgressTimer);
+      saveProgressTimer = null;
+    }
+  }
+
   function saveReadingProgress() {
+    clearSaveProgressTimer();
     if (!readingDocumentId || restoringReading || !window.MDPreviewAndroid ||
         !window.MDPreviewAndroid.saveReadingProgress) return;
     var max = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
     readingProgress = max > 0 ? Math.max(0, Math.min(1, window.scrollY / max)) : 0;
+    if (readingDocumentId === lastSavedDocumentId &&
+        Math.abs(readingProgress - lastSavedProgress) < 0.0005) return;
+    lastSavedDocumentId = readingDocumentId;
+    lastSavedProgress = readingProgress;
     window.MDPreviewAndroid.saveReadingProgress(readingDocumentId, readingProgress);
   }
+
+  function scheduleSaveReadingProgress() {
+    if (!readingDocumentId || restoringReading || !window.MDPreviewAndroid ||
+        !window.MDPreviewAndroid.saveReadingProgress) return;
+    clearSaveProgressTimer();
+    saveProgressTimer = setTimeout(saveReadingProgress, 60);
+  }
+
   function restoreReadingProgress() {
     if (!restoringReading) return;
     var max = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
@@ -158,7 +183,7 @@
   ['wheel', 'touchstart', 'pointerdown', 'keydown'].forEach(function(name) {
     window.addEventListener(name, userStartedReading, { passive: true });
   });
-  window.addEventListener('scroll', saveReadingProgress, { passive: true });
+  window.addEventListener('scroll', scheduleSaveReadingProgress, { passive: true });
   window.addEventListener('pagehide', saveReadingProgress);
   document.addEventListener('visibilitychange', function() {
     if (document.hidden) saveReadingProgress();
@@ -166,13 +191,42 @@
   if (window.ResizeObserver) new ResizeObserver(restoreReadingProgress).observe(previewEl);
   window.__mdPreviewSaveReadingProgress = saveReadingProgress;
 
+  function highlightCodeBlocks(version) {
+    if (!window.hljs || !window.hljs.highlightElement) return;
+    var blocks = Array.prototype.slice.call(previewEl.querySelectorAll('pre > code'));
+    var index = 0;
+
+    function step() {
+      if (version !== renderVersion) return;
+      var start = performance.now();
+      while (index < blocks.length) {
+        var block = blocks[index++];
+        if (block.classList.contains('language-mermaid') ||
+            block.classList.contains('mermaid') ||
+            block.dataset.highlighted === 'yes') {
+          continue;
+        }
+        window.hljs.highlightElement(block);
+        if (performance.now() - start >= 8) {
+          idle(step);
+          return;
+        }
+      }
+    }
+
+    if (blocks.length) step();
+  }
+
   function render(payload) {
     saveReadingProgress();
+    var version = ++renderVersion;
     readingDocumentId = payload && payload.documentId ? String(payload.documentId) : null;
     restoringReading = !!readingDocumentId;
     readingProgress = readingDocumentId && window.MDPreviewAndroid && window.MDPreviewAndroid.getReadingProgress
       ? Number(window.MDPreviewAndroid.getReadingProgress(readingDocumentId)) : 0;
     if (!Number.isFinite(readingProgress) || readingProgress < 0 || readingProgress > 1) readingProgress = 0;
+    lastSavedDocumentId = readingDocumentId;
+    lastSavedProgress = readingProgress;
 
     closeSearch(true);
     var markdown = payload && payload.markdown ? String(payload.markdown) : '';
@@ -191,8 +245,9 @@
       requestAnimationFrame(restoreReadingProgress);
     }
     idle(function() {
-      if (window.hljs && window.hljs.highlightAll) window.hljs.highlightAll();
+      if (version !== renderVersion) return;
       enhance(flags);
+      highlightCodeBlocks(version);
     });
   }
 
@@ -407,9 +462,12 @@
 
   function setEmpty() {
     saveReadingProgress();
+    ++renderVersion;
     readingDocumentId = null;
     restoringReading = false;
     readingProgress = 0;
+    lastSavedDocumentId = null;
+    lastSavedProgress = -1;
     closeSearch(true);
     document.body.classList.add('empty');
     titleEl.textContent = 'MD Preview';
