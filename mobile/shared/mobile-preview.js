@@ -45,16 +45,36 @@
     });
   }
 
-  function applyTheme(e) {
-    var dark = !!e.matches;
-    lightSheet.media = dark ? 'not all' : '';
-    darkSheet.media = dark ? '' : 'not all';
+  var nativeColorScheme = null;
+  var darkMediaQuery = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
+
+  function isDarkTheme() {
+    if (nativeColorScheme === 'dark') return true;
+    if (nativeColorScheme === 'light') return false;
+    return !!(darkMediaQuery && darkMediaQuery.matches);
   }
 
-  if (window.matchMedia) {
-    var mq = window.matchMedia('(prefers-color-scheme: dark)');
-    applyTheme(mq);
-    if (mq.addEventListener) mq.addEventListener('change', applyTheme);
+  function applyTheme() {
+    var dark = isDarkTheme();
+    lightSheet.media = dark ? 'not all' : '';
+    darkSheet.media = dark ? '' : 'not all';
+    if (window.__updatePreviewTheme) window.__updatePreviewTheme(dark);
+  }
+
+  function setColorScheme(scheme) {
+    if (scheme === 'dark' || scheme === 'light') {
+      nativeColorScheme = scheme;
+      document.documentElement.dataset.theme = scheme;
+    } else {
+      nativeColorScheme = null;
+      delete document.documentElement.dataset.theme;
+    }
+    applyTheme();
+  }
+
+  applyTheme();
+  if (darkMediaQuery && darkMediaQuery.addEventListener) {
+    darkMediaQuery.addEventListener('change', applyTheme);
   }
 
   function hasUnescapedPair(text, open, close) {
@@ -122,13 +142,38 @@
   var readingDocumentId = null;
   var restoringReading = false;
   var readingProgress = 0;
+  var lastSavedDocumentId = null;
+  var lastSavedProgress = -1;
+  var saveProgressTimer = null;
+  var renderVersion = 0;
+
+  function clearSaveProgressTimer() {
+    if (saveProgressTimer !== null) {
+      clearTimeout(saveProgressTimer);
+      saveProgressTimer = null;
+    }
+  }
+
   function saveReadingProgress() {
+    clearSaveProgressTimer();
     if (!readingDocumentId || restoringReading || !window.MDPreviewAndroid ||
         !window.MDPreviewAndroid.saveReadingProgress) return;
     var max = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
     readingProgress = max > 0 ? Math.max(0, Math.min(1, window.scrollY / max)) : 0;
+    if (readingDocumentId === lastSavedDocumentId &&
+        Math.abs(readingProgress - lastSavedProgress) < 0.0005) return;
+    lastSavedDocumentId = readingDocumentId;
+    lastSavedProgress = readingProgress;
     window.MDPreviewAndroid.saveReadingProgress(readingDocumentId, readingProgress);
   }
+
+  function scheduleSaveReadingProgress() {
+    if (!readingDocumentId || restoringReading || !window.MDPreviewAndroid ||
+        !window.MDPreviewAndroid.saveReadingProgress) return;
+    clearSaveProgressTimer();
+    saveProgressTimer = setTimeout(saveReadingProgress, 60);
+  }
+
   function restoreReadingProgress() {
     if (!restoringReading) return;
     var max = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
@@ -138,7 +183,7 @@
   ['wheel', 'touchstart', 'pointerdown', 'keydown'].forEach(function(name) {
     window.addEventListener(name, userStartedReading, { passive: true });
   });
-  window.addEventListener('scroll', saveReadingProgress, { passive: true });
+  window.addEventListener('scroll', scheduleSaveReadingProgress, { passive: true });
   window.addEventListener('pagehide', saveReadingProgress);
   document.addEventListener('visibilitychange', function() {
     if (document.hidden) saveReadingProgress();
@@ -146,15 +191,44 @@
   if (window.ResizeObserver) new ResizeObserver(restoreReadingProgress).observe(previewEl);
   window.__mdPreviewSaveReadingProgress = saveReadingProgress;
 
+  function highlightCodeBlocks(version) {
+    if (!window.hljs || !window.hljs.highlightElement) return;
+    var blocks = Array.prototype.slice.call(previewEl.querySelectorAll('pre > code'));
+    var index = 0;
+
+    function step() {
+      if (version !== renderVersion) return;
+      var start = performance.now();
+      while (index < blocks.length) {
+        var block = blocks[index++];
+        if (block.classList.contains('language-mermaid') ||
+            block.classList.contains('mermaid') ||
+            block.dataset.highlighted === 'yes') {
+          continue;
+        }
+        window.hljs.highlightElement(block);
+        if (performance.now() - start >= 8) {
+          idle(step);
+          return;
+        }
+      }
+    }
+
+    if (blocks.length) step();
+  }
+
   function render(payload) {
     saveReadingProgress();
+    var version = ++renderVersion;
     readingDocumentId = payload && payload.documentId ? String(payload.documentId) : null;
     restoringReading = !!readingDocumentId;
     readingProgress = readingDocumentId && window.MDPreviewAndroid && window.MDPreviewAndroid.getReadingProgress
       ? Number(window.MDPreviewAndroid.getReadingProgress(readingDocumentId)) : 0;
     if (!Number.isFinite(readingProgress) || readingProgress < 0 || readingProgress > 1) readingProgress = 0;
+    lastSavedDocumentId = readingDocumentId;
+    lastSavedProgress = readingProgress;
 
-    closeSearch();
+    closeSearch(true);
     var markdown = payload && payload.markdown ? String(payload.markdown) : '';
     var name = payload && payload.name ? String(payload.name) : 'Untitled.md';
     var baseHref = payload && payload.baseHref ? String(payload.baseHref) : '';
@@ -165,13 +239,15 @@
     if (baseHref) baseEl.setAttribute('href', baseHref);
     else baseEl.removeAttribute('href');
     previewEl.innerHTML = window.marked ? window.marked.parse(markdown) : markdown;
+    syncBackState();
     if (readingDocumentId) {
       restoreReadingProgress();
       requestAnimationFrame(restoreReadingProgress);
     }
     idle(function() {
-      if (window.hljs && window.hljs.highlightAll) window.hljs.highlightAll();
+      if (version !== renderVersion) return;
       enhance(flags);
+      highlightCodeBlocks(version);
     });
   }
 
@@ -345,6 +421,7 @@
     searchOriginScroll = position;
     document.body.classList.add('searching');
     searchBox.hidden = false;
+    syncBackState();
     focusSearchInput(position);
   });
 
@@ -363,29 +440,70 @@
     }
   });
 
-  function closeSearch() {
-    var position = searchHits.length ? currentScroll() : searchOriginScroll;
+  function syncBackState() {
+    if (window.MDPreviewAndroid && window.MDPreviewAndroid.setCanGoBack) {
+      var canGoBack = !document.body.classList.contains('empty') ||
+        document.body.classList.contains('searching');
+      window.MDPreviewAndroid.setCanGoBack(canGoBack);
+    }
+  }
+
+  function closeSearch(skipRestore) {
+    var position = skipRestore ? null : (searchHits.length ? currentScroll() : searchOriginScroll);
     searchInput.blur();
     document.body.classList.remove('searching');
     searchBox.hidden = true;
     searchInput.value = '';
     clearSearch();
-    restoreScroll(position);
+    if (position) restoreScroll(position);
     searchOriginScroll = null;
+    syncBackState();
   }
 
-  searchClose.addEventListener('click', closeSearch);
+  function setEmpty() {
+    saveReadingProgress();
+    ++renderVersion;
+    readingDocumentId = null;
+    restoringReading = false;
+    readingProgress = 0;
+    lastSavedDocumentId = null;
+    lastSavedProgress = -1;
+    closeSearch(true);
+    document.body.classList.add('empty');
+    titleEl.textContent = 'MD Preview';
+    document.title = 'MD Preview';
+    baseEl.removeAttribute('href');
+    previewEl.innerHTML = '';
+    window.scrollTo(0, 0);
+    syncBackState();
+    sendNative('recent');
+  }
+
+  function handleBack() {
+    if (document.body.classList.contains('searching')) {
+      closeSearch();
+      return true;
+    }
+    if (!document.body.classList.contains('empty')) {
+      setEmpty();
+      return true;
+    }
+    syncBackState();
+    return false;
+  }
+
+  searchClose.addEventListener('click', function() {
+    closeSearch();
+  });
 
   window.MDPreview = {
     render: render,
     setRecent: renderRecent,
-    setEmpty: function() {
-      closeSearch();
-      document.body.classList.add('empty');
-      titleEl.textContent = 'MD Preview';
-      previewEl.innerHTML = '';
-    }
+    setEmpty: setEmpty,
+    setColorScheme: setColorScheme,
+    handleBack: handleBack
   };
 
+  syncBackState();
   sendNative('recent');
 })();
